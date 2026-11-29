@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="uk">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ЛР6 — браузерні перевірки</title>
+<style>
+  body { font: 16px system-ui; margin: 16px; }
+  iframe { display: block; width: 100%; height: 650px; border: 1px solid #888; }
+  .pass { color: #145c2d; } .fail { color: #a71919; }
+</style>
+<h1>Перевірки реальної сторінки та API</h1>
+<p>Вигадані дані; замінено лише fetch. Жодних бібліотек.</p>
+<ol id="checks"></ol>
+<iframe title="Сторінка лабораторної" src="../index.html"></iframe>
+<script>
+'use strict';
+window.testResult = { passed: false, checks: [] };
+const frame = document.querySelector('iframe');
+const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+function check(name, condition) {
+  const item = document.createElement('li');
+  item.textContent = (condition ? 'PASS: ' : 'FAIL: ') + name;
+  item.className = condition ? 'pass' : 'fail';
+  document.querySelector('#checks').append(item);
+  window.testResult.checks.push({ name, passed: Boolean(condition) });
+  if (!condition) throw new Error(name);
+}
+async function until(predicate) {
+  const end = Date.now() + 3000;
+  while (!predicate()) {
+    if (Date.now() > end) throw new Error('Очікування стану перевищило 3 с');
+    await pause();
+  }
+}
+// This payload deliberately contains only fictional data, including forbidden
+// extra fields: the production renderer must project only the assigned fields.
+function payload(prefix = 'Тестове місто') {
+  return { results: Array.from({ length: 5 }, (_, i) => ({
+    picture: {},
+    location: { city: prefix + i, country: 'Тестова країна', postcode: i ? 'AB 012' : 12345 },
+    email: 'fiction' + i + '@example.test',
+    name: { first: 'FORBIDDEN_NAME' }, gender: 'FORBIDDEN_GENDER',
+    dob: { age: 99 }, phone: 'FORBIDDEN_PHONE'
+  })) };
+}
+frame.addEventListener('load', async () => {
+  try {
+    const w = frame.contentWindow;
+    const d = w.document;
+    const button = d.querySelector('#load-users');
+    const status = d.querySelector('#status');
+    const users = d.querySelector('#users');
+    check('Сторінка містить кнопку, live-статус і сітку', button && status && users);
+    check('Початково немає запиту й карток', !button.disabled && !users.children.length &&
+      !w.performance.getEntriesByType('resource').some(r => r.name.includes('randomuser.me')));
+    check('Статус доступний для читача екрана', status.getAttribute('role') === 'status' &&
+      status.getAttribute('aria-live') === 'polite');
+    let calls = 0;
+    let release;
+    w.fetch = () => { calls++; return new Promise(resolve => { release = resolve; }); };
+    button.click();
+    check('Під час запиту кнопка вимкнена, позначено busy', button.disabled &&
+      users.getAttribute('aria-busy') === 'true' && /завантаж/i.test(status.textContent));
+    // Dispatch bypasses the native disabled guard and checks our own handler.
+    button.dispatchEvent(new w.MouseEvent('click'));
+    check('Повторний клік не створює паралельного запиту', calls === 1);
+    release({ ok: true, json: () => Promise.resolve(payload()) });
+    await until(() => !button.disabled);
+    check('Успіх: рівно 5 карток і повідомлення', users.children.length === 5 &&
+      /5/.test(status.textContent) && users.getAttribute('aria-busy') === 'false');
+    const first = users.firstElementChild;
+    check('Картка показує тільки потрібні поля', first.querySelectorAll('dt').length === 4 &&
+      ['Місто', 'Країна', 'Поштовий індекс', 'Електронна пошта'].every(t => first.textContent.includes(t)) &&
+      !users.textContent.includes('FORBIDDEN') && first.textContent.includes('fiction0@example.test'));
+    check('Числовий і рядковий індекси збережені', first.textContent.includes('12345') &&
+      users.children[1].textContent.includes('AB 012'));
+    check('Відсутнє фото має видиму доступну заміну', first.textContent.includes('Фото недоступне') &&
+      !first.querySelector('img'));
+    const hostile = '<img src=x onerror="window.pwned=true">';
+    const next = payload(hostile);
+    next.results[0].picture.large = location.origin + '/missing-fixture-photo.png';
+    next.results[1].location = {};
+    next.results[1].email = '';
+    // An HTTP-success response with non-image content must also fall back.
+    next.results[2].picture.large = location.origin +
+      '/tests/browser.html?not-an-image';
+    button.click();
+    check('Новий запит очищає старі результати', users.children.length === 0);
+    release({ ok: true, json: () => Promise.resolve(next) });
+    await until(() => !button.disabled);
+    await until(() => !users.firstElementChild.querySelector('img'));
+    check('Повторне завантаження замінює картки', users.children.length === 5 &&
+      !users.textContent.includes('Тестове місто'));
+    check('Ворожий HTML лишається текстом', users.textContent.includes(hostile) &&
+      !users.querySelector('[onerror]') && !w.pwned);
+    check('Порожні поля мають текстову заміну', users.children[1].textContent.includes('Не вказано'));
+    check('Зламане фото замінюється видимим текстом', users.firstElementChild.textContent.includes('Фото недоступне'));
+    for (const [kind, response] of [
+      ['мережа', () => Promise.reject(new Error('offline'))],
+      ['HTTP', () => Promise.resolve({ ok: false, status: 503 })],
+      ['JSON', () => Promise.resolve({ ok: true, json: () => Promise.reject(new SyntaxError('bad JSON')) })],
+      ['API', () => Promise.resolve({ ok: true, json: () => Promise.resolve({ error: 'fictional failure' }) })]
+    ]) {
+      w.fetch = response;
+      button.click();
+      await until(() => !button.disabled);
+      check(kind + ': зрозуміла помилка та можливість повтору', /не вдалося/i.test(status.textContent) &&
+        /спробуйте/i.test(status.textContent) && !users.children.length &&
+        users.getAttribute('aria-busy') === 'false');
+      w.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(payload('Повтор')) });
+      button.click();
+      await until(() => !button.disabled);
+      check(kind + ': повтор успішний', users.children.length === 5 && /5/.test(status.textContent));
+    }
+    // Leave long fictional content available for independent geometry measurements.
+    const long = payload('Місто'.repeat(25));
+    long.results.forEach(user => {
+      user.email = 'verylongfictionaladdress'.repeat(8) + '@example.test';
+      user.location.country = 'Країна'.repeat(25);
+    });
+    w.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(long) });
+    button.click();
+    await until(() => !button.disabled);
+    check('Довгі дані відображаються повністю', users.textContent.includes(long.results[0].email));
+    window.testResult.passed = true;
+  } catch (error) {
+    window.testResult.error = error.message;
+  } finally {
+    window.testResult.finished = true;
+    document.title = window.testResult.passed ? 'PASS — ЛР6' : 'FAIL — ЛР6';
+  }
+});
+</script>
+</html>
